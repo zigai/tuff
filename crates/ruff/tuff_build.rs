@@ -20,6 +20,11 @@ pub(crate) fn identity() -> Result<(), Box<dyn Error>> {
         Ok(value) => value,
         Err(_) => git(&["describe", "--tags", "--dirty", "--always"])?,
     };
+    // Ruff's VS Code extension parses major.minor.patch from `--version` without a `v` prefix.
+    let version = version
+        .strip_prefix('v')
+        .filter(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        .unwrap_or(&version);
     let commit = match env::var("TUFF_BUILD_COMMIT") {
         Ok(value) => value,
         Err(_) => git(&["rev-parse", "--short", "HEAD"])?,
