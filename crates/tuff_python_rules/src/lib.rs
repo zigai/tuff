@@ -55,6 +55,7 @@ struct LoadedRule {
     name: &'static str,
     manifest: RuleManifest,
     filter: RuleFilter,
+    watched_globs: Vec<String>,
 }
 
 impl Plugins {
@@ -132,10 +133,27 @@ impl Plugins {
                     rule.path.display()
                 )
             })?;
+            let mut watched_globs = Vec::new();
+            for watched in &rule.watch_files {
+                if discovery::is_glob(watched) {
+                    globset::GlobBuilder::new(watched)
+                        .literal_separator(true)
+                        .build()
+                        .with_context(|| {
+                            format!(
+                                "invalid watch_files glob `{watched}` for Python rule `{}` in {}",
+                                rule.name,
+                                rule.path.display()
+                            )
+                        })?;
+                    watched_globs.push(watched.clone());
+                }
+            }
             rules.push(LoadedRule {
                 name: intern(&rule.name),
                 manifest: rule,
                 filter,
+                watched_globs,
             });
         }
         Ok(Self {
@@ -165,6 +183,8 @@ impl Plugins {
         hash_field(&mut hasher, self.fingerprint.as_bytes());
         let mut active = Vec::new();
         let mut cacheable = true;
+        let mut watched_globs = Vec::new();
+        let mut seen_globs = FxHashSet::default();
         for (index, rule) in self.rules.iter().enumerate() {
             if !enabled(rule.name) {
                 continue;
@@ -176,7 +196,22 @@ impl Plugins {
             hash_field(&mut hasher, rule.name.as_bytes());
             hash_field(&mut hasher, options.to_string().as_bytes());
             cacheable &= rule.manifest.cacheable;
+            for glob in &rule.watched_globs {
+                if seen_globs.insert(glob.as_str()) {
+                    watched_globs.push(glob.as_str());
+                }
+            }
             active.push(ActiveRule { index, options });
+        }
+        for glob in watched_globs {
+            hash_field(&mut hasher, glob.as_bytes());
+            if let Err(error) = discovery::hash_watched(&mut hasher, &self.root, glob) {
+                log::warn!("Failed to hash watched files for glob `{glob}`: {error:#}");
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_nanos());
+                hash_field(&mut hasher, format!("unreadable:{now}").as_bytes());
+            }
         }
         if !cacheable {
             // A run-specific value keeps files checked by uncacheable rules out of the
@@ -305,7 +340,7 @@ impl PythonRules {
             rule.manifest
                 .watch_files
                 .iter()
-                .map(|watched| self.plugins.root.join(watched))
+                .map(|watched| discovery::watched_root(&self.plugins.root, watched))
         })
     }
 
@@ -349,7 +384,25 @@ impl PythonRules {
             0
         };
         let offset = TextSize::try_from(bom).unwrap_or_default();
-        let side_table = filter::side_table(file.module, file.comments, file.qualified_name);
+        let need_names = candidates.iter().any(|active| {
+            self.plugins.rules[active.index]
+                .manifest
+                .needs_qualified_names
+        });
+        let need_comments = candidates
+            .iter()
+            .any(|active| self.plugins.rules[active.index].manifest.needs_comments);
+        let side_table = filter::side_table(
+            file.module,
+            file.comments,
+            file.qualified_name,
+            need_names,
+            need_comments,
+        );
+        let filter::SideTable {
+            qualified_names,
+            comments,
+        } = side_table;
         let shift = |range: TextRange| {
             (
                 u32::from(range.start().checked_sub(offset).unwrap_or_default()),
@@ -360,15 +413,24 @@ impl PythonRules {
             path: file.path.to_string_lossy().into_owned(),
             rel_path: relative,
             source: &file.source[bom..],
-            qualified_names: side_table
-                .qualified_names
-                .into_iter()
-                .map(|(range, name)| {
-                    let (start, end) = shift(range);
-                    (start, end, name)
-                })
-                .collect(),
-            comments: side_table.comments.into_iter().map(shift).collect(),
+            qualified_names: if need_names {
+                Some(
+                    qualified_names
+                        .into_iter()
+                        .map(|(range, name)| {
+                            let (start, end) = shift(range);
+                            (start, end, name)
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            },
+            comments: if need_comments {
+                Some(comments.into_iter().map(shift).collect())
+            } else {
+                None
+            },
             active_rules: candidates
                 .iter()
                 .map(|active| self.plugins.rules[active.index].name)
@@ -465,13 +527,16 @@ impl PythonRules {
     }
 }
 
-/// Hashes the names and contents of every rule's `watch_files`, or returns `None` when no
-/// rule watches files.
+/// Hashes the names and contents of every rule's literal `watch_files`, or returns `None` when no
+/// rule watches literal paths. Globs are hashed when rules are activated.
 fn watched_key(root: &Path, manifest: &Manifest) -> Result<Option<String>> {
     let mut hasher = Sha256::new();
     let mut any = false;
     for rule in &manifest.rules {
         for watched in &rule.watch_files {
+            if discovery::is_glob(watched) {
+                continue;
+            }
             any = true;
             hash_field(&mut hasher, watched.as_bytes());
             discovery::hash_path(&mut hasher, &root.join(watched))?;

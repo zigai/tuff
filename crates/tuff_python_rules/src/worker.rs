@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -69,19 +69,15 @@ struct ManifestRequest {
     files: Vec<String>,
 }
 
-#[derive(Serialize)]
-struct CheckRequest<'a> {
-    command: &'static str,
-    files: [&'a FilePayload<'a>; 1],
-}
+const MAX_BATCH_SIZE: usize = 8;
 
 #[derive(Serialize)]
 pub(crate) struct FilePayload<'a> {
     pub(crate) path: String,
     pub(crate) rel_path: String,
     pub(crate) source: &'a str,
-    pub(crate) qualified_names: Vec<(u32, u32, String)>,
-    pub(crate) comments: Vec<(u32, u32)>,
+    pub(crate) qualified_names: Option<Vec<(u32, u32, String)>>,
+    pub(crate) comments: Option<Vec<(u32, u32)>>,
     pub(crate) active_rules: Vec<&'static str>,
     pub(crate) options_by_rule: BTreeMap<&'static str, &'a serde_json::Value>,
 }
@@ -183,13 +179,17 @@ impl Worker {
 
     fn send(&mut self, message: &impl Serialize) -> Result<()> {
         let payload = serde_json::to_vec(message)?;
+        self.send_payload(&payload)
+    }
+
+    fn send_payload(&mut self, payload: &[u8]) -> Result<()> {
         let length = u32::try_from(payload.len()).context("worker request is too large")?;
         let stdin = self
             .stdin
             .as_mut()
             .ok_or_else(|| anyhow!("worker input is closed"))?;
         stdin.write_all(&length.to_be_bytes())?;
-        stdin.write_all(&payload)?;
+        stdin.write_all(payload)?;
         stdin.flush()?;
         Ok(())
     }
@@ -206,7 +206,16 @@ impl Worker {
         &mut self,
         request: &impl Serialize,
     ) -> std::result::Result<T, ExchangeError> {
-        self.send(request).map_err(ExchangeError::Broken)?;
+        let payload =
+            serde_json::to_vec(request).map_err(|error| ExchangeError::Broken(error.into()))?;
+        self.exchange_payload(&payload)
+    }
+
+    fn exchange_payload<T: DeserializeOwned>(
+        &mut self,
+        payload: &[u8],
+    ) -> std::result::Result<T, ExchangeError> {
+        self.send_payload(payload).map_err(ExchangeError::Broken)?;
         match self.receive().map_err(ExchangeError::Broken)? {
             Reply::Result(value) => Ok(value),
             Reply::Error(message) => Err(ExchangeError::Rejected(message)),
@@ -234,10 +243,18 @@ impl Drop for Worker {
     }
 }
 
+type ReplySlot = Arc<Mutex<Option<Result<CheckResult>>>>;
+
+struct PendingCheck {
+    file: Vec<u8>,
+    slot: ReplySlot,
+}
+
 #[derive(Default)]
 struct PoolState {
     idle: Vec<Worker>,
     live: usize,
+    pending: VecDeque<PendingCheck>,
 }
 
 /// Lazily started workers, at most `capacity` at a time.
@@ -245,7 +262,7 @@ pub(crate) struct WorkerPool {
     spec: WorkerSpec,
     capacity: usize,
     state: Mutex<PoolState>,
-    released: Condvar,
+    ready: Condvar,
 }
 
 impl std::fmt::Debug for WorkerPool {
@@ -271,7 +288,7 @@ pub(crate) fn shared_pool(spec: WorkerSpec, key: &str, capacity: usize) -> Arc<W
         spec: key.1.clone(),
         capacity,
         state: Mutex::new(PoolState::default()),
-        released: Condvar::new(),
+        ready: Condvar::new(),
     });
     pools.insert(key, Arc::downgrade(&pool));
     pool
@@ -298,101 +315,146 @@ impl WorkerPool {
     }
 
     pub(crate) fn check(&self, file: &FilePayload<'_>) -> Result<CheckResult> {
-        let mut lease = self.acquire()?;
-        let request = CheckRequest {
-            command: "check_batch",
-            files: [file],
-        };
-        let Some(worker) = lease.worker.as_mut() else {
-            bail!("worker lease is empty");
-        };
-        match worker.exchange::<Vec<CheckResult>>(&request) {
-            Ok(mut results) => {
-                lease.release();
-                results
-                    .pop()
-                    .ok_or_else(|| anyhow!("Python rule worker returned no result"))
-            }
-            Err(ExchangeError::Rejected(message)) => {
-                lease.release();
-                Err(anyhow!("Python rule worker rejected the file: {message}"))
-            }
-            Err(ExchangeError::Broken(error)) => Err(lease.break_worker(error)),
-        }
-    }
+        let serialized = serde_json::to_vec(file)?;
+        let slot: ReplySlot = Arc::new(Mutex::new(None));
+        self.lock().pending.push_back(PendingCheck {
+            file: serialized,
+            slot: Arc::clone(&slot),
+        });
+        self.ready.notify_all();
 
-    fn acquire(&self) -> Result<Lease<'_>> {
-        let mut state = self.lock();
         loop {
-            if let Some(worker) = state.idle.pop() {
-                return Ok(Lease {
-                    pool: self,
-                    worker: Some(worker),
-                });
+            let mut state = self.lock();
+            if let Some(result) = take_slot(&slot) {
+                return result;
             }
-            if state.live < self.capacity {
-                state.live += 1;
-                drop(state);
-                return match Worker::start(&self.spec) {
-                    Ok((worker, _)) => Ok(Lease {
-                        pool: self,
-                        worker: Some(worker),
-                    }),
-                    Err(error) => {
-                        self.discard();
-                        Err(error)
-                    }
+            let runnable =
+                !state.pending.is_empty() && (!state.idle.is_empty() || state.live < self.capacity);
+            if !runnable {
+                let _guard = self
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            }
+
+            let mut batch = Vec::with_capacity(MAX_BATCH_SIZE.min(state.pending.len()));
+            for _ in 0..MAX_BATCH_SIZE {
+                let Some(pending) = state.pending.pop_front() else {
+                    break;
                 };
+                batch.push(pending);
             }
-            state = self
-                .released
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            let worker = if let Some(worker) = state.idle.pop() {
+                Some(worker)
+            } else {
+                state.live += 1;
+                None
+            };
+            drop(state);
+
+            let mut worker = match worker {
+                Some(worker) => worker,
+                None => match Worker::start(&self.spec) {
+                    Ok((worker, _)) => worker,
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        let mut state = self.lock();
+                        state.live = state.live.saturating_sub(1);
+                        fail_batch(&batch, &message);
+                        drop(state);
+                        self.ready.notify_all();
+                        continue;
+                    }
+                },
+            };
+
+            let payload = encode_check_batch(&batch);
+            let outcome = worker.exchange_payload::<Vec<CheckResult>>(&payload);
+            match outcome {
+                Ok(results) if results.len() == batch.len() => {
+                    let mut state = self.lock();
+                    for (pending, result) in batch.into_iter().zip(results) {
+                        fill_slot(&pending.slot, Ok(result));
+                    }
+                    state.idle.push(worker);
+                    drop(state);
+                    self.ready.notify_all();
+                }
+                Ok(results) => {
+                    let error = anyhow!(
+                        "Python rule worker returned {} results for {} files",
+                        results.len(),
+                        batch.len()
+                    );
+                    let message = format!("{:#}", worker.broken(error));
+                    let mut state = self.lock();
+                    state.live = state.live.saturating_sub(1);
+                    fail_batch(&batch, &message);
+                    drop(state);
+                    self.ready.notify_all();
+                }
+                Err(ExchangeError::Rejected(message)) => {
+                    let message = format!("Python rule worker rejected the file: {message}");
+                    let mut state = self.lock();
+                    fail_batch(&batch, &message);
+                    state.idle.push(worker);
+                    drop(state);
+                    self.ready.notify_all();
+                }
+                Err(ExchangeError::Broken(error)) => {
+                    let message = format!("{:#}", worker.broken(error));
+                    let mut state = self.lock();
+                    state.live = state.live.saturating_sub(1);
+                    fail_batch(&batch, &message);
+                    drop(state);
+                    self.ready.notify_all();
+                }
+            }
         }
     }
 
     fn release(&self, worker: Worker) {
         self.lock().idle.push(worker);
-        self.released.notify_one();
+        self.ready.notify_all();
     }
 
     fn discard(&self) {
         let mut state = self.lock();
         state.live = state.live.saturating_sub(1);
         drop(state);
-        self.released.notify_one();
+        self.ready.notify_all();
     }
 }
 
-/// Returns its worker to the pool, or retires it if the exchange did not complete.
-struct Lease<'pool> {
-    pool: &'pool WorkerPool,
-    worker: Option<Worker>,
+fn take_slot(slot: &ReplySlot) -> Option<Result<CheckResult>> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
-impl Lease<'_> {
-    fn release(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            self.pool.release(worker);
+fn fill_slot(slot: &ReplySlot, result: Result<CheckResult>) {
+    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+}
+
+fn fail_batch(batch: &[PendingCheck], message: &str) {
+    for pending in batch {
+        fill_slot(&pending.slot, Err(anyhow!("{message}")));
+    }
+}
+
+fn encode_check_batch(batch: &[PendingCheck]) -> Vec<u8> {
+    let capacity = 32
+        + batch
+            .iter()
+            .map(|pending| pending.file.len() + 1)
+            .sum::<usize>();
+    let mut payload = Vec::with_capacity(capacity);
+    payload.extend_from_slice(b"{\"command\":\"check_batch\",\"files\":[");
+    for (index, pending) in batch.iter().enumerate() {
+        if index > 0 {
+            payload.push(b',');
         }
+        payload.extend_from_slice(&pending.file);
     }
-
-    fn break_worker(&mut self, error: anyhow::Error) -> anyhow::Error {
-        let error = match self.worker.take() {
-            Some(worker) => worker.broken(error),
-            None => error,
-        };
-        self.pool.discard();
-        error
-    }
-}
-
-impl Drop for Lease<'_> {
-    fn drop(&mut self) {
-        if let Some(mut worker) = self.worker.take() {
-            let _ = worker.child.kill();
-            drop(worker);
-            self.pool.discard();
-        }
-    }
+    payload.extend_from_slice(b"]}");
+    payload
 }

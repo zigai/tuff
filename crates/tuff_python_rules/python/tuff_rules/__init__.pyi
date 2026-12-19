@@ -51,6 +51,8 @@ class TuffRule:
     node_kinds: tuple[str, ...]
     watch_files: tuple[str, ...]
     cacheable: bool
+    needs_qualified_names: bool
+    needs_comments: bool
     def check(self, tree: ast.Module, ctx: RuleContext) -> None:
         """Inspect `tree` and report findings through `ctx`. Do not mutate `tree`."""
 
@@ -64,6 +66,8 @@ def tuff_rule(
     node_kinds: Iterable[str] = (),
     watch_files: Iterable[str] = (),
     cacheable: bool = True,
+    needs_qualified_names: bool = True,
+    needs_comments: bool = True,
 ) -> Callable[[Callable[[ast.Module, RuleContext], None]], type[TuffRule]]:
     """Turn a `check(tree, ctx)` function into a `TuffRule` subclass."""
 

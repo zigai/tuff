@@ -92,6 +92,8 @@ pub(crate) fn side_table(
     module: &ModModule,
     comments: &CommentRanges,
     qualified_name: &dyn Fn(&Expr) -> Option<String>,
+    need_names: bool,
+    need_comments: bool,
 ) -> SideTable {
     struct Names<'a> {
         resolve: &'a dyn Fn(&Expr) -> Option<String>,
@@ -109,14 +111,23 @@ pub(crate) fn side_table(
         }
     }
 
-    let mut names = Names {
-        resolve: qualified_name,
-        names: Vec::new(),
+    let qualified_names = if need_names {
+        let mut names = Names {
+            resolve: qualified_name,
+            names: Vec::new(),
+        };
+        names.visit_body(&module.body);
+        names.names
+    } else {
+        Vec::new()
     };
-    names.visit_body(&module.body);
     SideTable {
-        qualified_names: names.names,
-        comments: comments.iter().copied().collect(),
+        qualified_names,
+        comments: if need_comments {
+            comments.iter().copied().collect()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -140,6 +151,8 @@ mod tests {
             node_kinds: Vec::new(),
             watch_files: Vec::new(),
             cacheable: true,
+            needs_qualified_names: true,
+            needs_comments: true,
             path: PathBuf::from("rule.py"),
         };
         edit(&mut rule);
@@ -196,6 +209,8 @@ mod tests {
             node_kinds: vec!["ExprCall".to_owned()],
             watch_files: Vec::new(),
             cacheable: true,
+            needs_qualified_names: true,
+            needs_comments: true,
             path: PathBuf::from("rule.py"),
         };
         assert!(RuleFilter::new(&manifest).is_err());
@@ -216,11 +231,17 @@ mod tests {
                 .map(Ranged::range)
                 .collect(),
         );
-        let table = side_table(parsed.syntax(), &comments, &|expr| match expr {
-            Expr::Name(name) if name.id.as_str() == "os" => Some("os".to_owned()),
-            Expr::Attribute(attribute) => Some(format!("os.{}", attribute.attr)),
-            _ => None,
-        });
+        let table = side_table(
+            parsed.syntax(),
+            &comments,
+            &|expr| match expr {
+                Expr::Name(name) if name.id.as_str() == "os" => Some("os".to_owned()),
+                Expr::Attribute(attribute) => Some(format!("os.{}", attribute.attr)),
+                _ => None,
+            },
+            true,
+            true,
+        );
         let names: Vec<_> = table
             .qualified_names
             .iter()

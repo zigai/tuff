@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import builtins
 import io
+import re
 import tokenize
 from pathlib import Path
 from typing import (
@@ -56,6 +57,8 @@ class TuffRule:
     node_kinds: tuple[str, ...] = ()
     watch_files: tuple[str, ...] = ()
     cacheable: bool = True
+    needs_qualified_names: bool = True
+    needs_comments: bool = True
 
     def check(self, tree: ast.Module, ctx: RuleContext) -> None:
         raise NotImplementedError
@@ -71,6 +74,8 @@ def tuff_rule(
     node_kinds: Iterable[str] = (),
     watch_files: Iterable[str] = (),
     cacheable: bool = True,
+    needs_qualified_names: bool = True,
+    needs_comments: bool = True,
 ) -> Callable[[Callable[[ast.Module, RuleContext], None]], type]:
     """Turn a `check(tree, ctx)` function into a `TuffRule` subclass."""
 
@@ -92,6 +97,8 @@ def tuff_rule(
                 "node_kinds": tuple(node_kinds),
                 "watch_files": tuple(watch_files),
                 "cacheable": cacheable,
+                "needs_qualified_names": needs_qualified_names,
+                "needs_comments": needs_comments,
                 "check": check,
             },
         )
@@ -207,20 +214,18 @@ class RuleContext:
         )
 
 
+_LINE_BREAKS = re.compile(rb"\r\n|\r|\n")
+
+
 def _line_starts(data: bytes) -> list[int]:
-    starts = [0]
-    index = 0
-    length = len(data)
-    while index < length:
-        byte = data[index]
-        if byte == 0x0A:
-            starts.append(index + 1)
-        elif byte == 0x0D:
-            if index + 1 < length and data[index + 1] == 0x0A:
-                index += 1
-            starts.append(index + 1)
-        index += 1
-    return starts
+    if b"\r" not in data:
+        starts = [0]
+        pos = data.find(b"\n")
+        while pos != -1:
+            starts.append(pos + 1)
+            pos = data.find(b"\n", pos + 1)
+        return starts
+    return [0, *(match.end() for match in _LINE_BREAKS.finditer(data))]
 
 
 def _scan_comments(source: str, line_starts: list[int]) -> list[Span]:

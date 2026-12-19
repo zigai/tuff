@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Barrier;
 
 use ruff_python_ast::Expr;
 use ruff_python_ast::token::TokenKind;
@@ -546,5 +548,259 @@ print(apply_edits(source, findings), end="")
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
         "import builtins as b\nfrom other import emit as print\nlog(1)\n\ndef run(log):\n    print(2)\n\n[print(x) for x in range(2)]\n"
+    );
+}
+
+#[test]
+fn line_starts_match_across_line_endings_and_multibyte_text() {
+    let script = r##"
+import ast
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from tuff_rules._api import RuleContext, _line_starts
+
+
+def reference(data):
+    starts = [0]
+    index = 0
+    length = len(data)
+    while index < length:
+        byte = data[index]
+        if byte == 0x0A:
+            starts.append(index + 1)
+        elif byte == 0x0D:
+            if index + 1 < length and data[index + 1] == 0x0A:
+                index += 1
+            starts.append(index + 1)
+        index += 1
+    return starts
+
+
+for data in [
+    b"",
+    b"a",
+    b"\n",
+    b"\r",
+    b"\r\n",
+    b"one\ntwo\n",
+    b"one\r\ntwo\r\n",
+    b"one\rtwo\r",
+    b"a\r\nb\nc\rd",
+    b"\n\n\r\r\n",
+    "é\nü\r\nö\r".encode(),
+]:
+    assert _line_starts(data) == reference(data), (data, _line_starts(data), reference(data))
+
+source = "é = 1  # còmment\r\nprint('ü')\rvalue = 2\nprint('ö')\n"
+ctx = RuleContext(source)
+tree = ast.parse(source)
+names = [node for node in ast.walk(tree) if isinstance(node, ast.Name)]
+assert names
+for node in names:
+    assert ctx.text(node) == node.id, (node.id, ctx.text(node), ctx.node_span(node))
+assert [ctx.text(span) for span in ctx.comments] == ["# còmment"]
+"##;
+    let output = std::process::Command::new(which::which("python3").unwrap())
+        .args(["-I", "-c", script])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("python"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn rules_can_opt_out_of_side_tables() {
+    let project = Project::new(&[(
+        "rules/off.py",
+        r#"
+import ast
+from tuff_rules import TuffRule
+
+
+class Off(TuffRule):
+    name = "side-table-off"
+    needs_qualified_names = False
+    needs_comments = False
+
+    def check(self, tree, ctx):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                ctx.report(node, node.id)
+"#,
+    )]);
+    let rules = project.rules(&[]);
+    let source = "value = 1  # comment\n";
+    let parsed = parse_module(source).unwrap();
+    let comments = CommentRanges::new(Vec::new());
+    let resolve = |_: &Expr| -> Option<String> {
+        panic!("qualified_name callback must not run when no active rule needs names")
+    };
+    let report = rules.check(&CheckedFile {
+        path: &project.root().join("module.py"),
+        source,
+        module: parsed.syntax(),
+        comments: &comments,
+        qualified_name: &resolve,
+        is_ignored: &|_| false,
+    });
+    assert_eq!(report.failures, []);
+    assert_eq!(texts(&report, source), ["value"]);
+    assert_eq!(report.findings[0].message, "value");
+}
+
+#[test]
+fn concurrent_checks_coalesce_without_cross_file_mixups() {
+    let project = Project::new(&[(
+        "rules/tag.py",
+        r#"
+import ast
+from tuff_rules import TuffRule
+
+
+class Tag(TuffRule):
+    name = "tag-rule"
+
+    def check(self, tree, ctx):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id == "TAG":
+                ctx.report(node, ctx.relative_path)
+"#,
+    )]);
+    let mut config = project.config();
+    config.workers = Some(NonZeroUsize::new(2).unwrap());
+    let plugins = Plugins::load(&config, project.root(), &project.root().join(".cache")).unwrap();
+    let rules = plugins.activate(|_| true, &BTreeMap::new());
+    let barrier = Barrier::new(16);
+    std::thread::scope(|scope| {
+        for thread in 0..16 {
+            let barrier = &barrier;
+            let rules = &rules;
+            let root = project.root();
+            scope.spawn(move || {
+                barrier.wait();
+                for iteration in 0..8 {
+                    let name = format!("file_{thread}_{iteration}.py");
+                    let count = (thread + iteration) % 5 + 1;
+                    let source = "TAG = 1\n".repeat(count);
+                    let report = check(rules, &root.join(&name), &source);
+                    assert_eq!(report.failures, []);
+                    assert_eq!(report.findings.len(), count);
+                    for finding in &report.findings {
+                        assert_eq!(finding.message, name);
+                        assert_eq!(&source[finding.range], "TAG");
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn glob_watch_rule(name: &str, watch_files: &str) -> String {
+    format!(
+        "from tuff_rules import TuffRule\n\n\nclass GlobRule(TuffRule):\n    name = '{name}'\n    watch_files = ({watch_files})\n\n    def check(self, tree, ctx):\n        pass\n"
+    )
+}
+
+#[test]
+fn glob_watch_files_track_nested_python_file_changes() {
+    let project = Project::new(&[(
+        "rules/watch.py",
+        &glob_watch_rule("watch-glob", "\"**/*.py\","),
+    )]);
+    let fingerprint = || project.rules(&[]).fingerprint().to_owned();
+    let first = fingerprint();
+    assert_eq!(first, fingerprint());
+    project.write("pkg/mod.py", "value = 1\n");
+    let added = fingerprint();
+    assert_ne!(first, added);
+    project.write("pkg/mod.py", "value = 2\n");
+    let edited = fingerprint();
+    assert_ne!(added, edited);
+    fs::remove_file(project.root().join("pkg/mod.py")).unwrap();
+    let deleted = fingerprint();
+    assert_ne!(edited, deleted);
+    assert_eq!(deleted, first);
+}
+
+#[test]
+fn glob_watch_files_skip_generated_and_cache_directories() {
+    let project = Project::new(&[(
+        "rules/watch.py",
+        &glob_watch_rule("watch-glob", "\"**/*.py\","),
+    )]);
+    let watched = [
+        ".venv/lib/mod.py",
+        "__pycache__/mod.py",
+        ".git/mod.py",
+        ".ruff_cache/mod.py",
+    ];
+    for path in watched {
+        project.write(path, "value = 1\n");
+    }
+    let before = project.rules(&[]).fingerprint().to_owned();
+    for path in watched {
+        project.write(path, "value = 2\n");
+        assert_eq!(
+            before,
+            project.rules(&[]).fingerprint(),
+            "{path} must not affect the fingerprint"
+        );
+    }
+}
+
+#[test]
+fn disabled_rules_do_not_hash_glob_watch_files() {
+    let project = Project::new(&[(
+        "rules/watch.py",
+        &glob_watch_rule("watch-glob", "\"**/*.py\","),
+    )]);
+    project.write("pkg/mod.py", "value = 1\n");
+    let fingerprint = || {
+        project
+            .load()
+            .unwrap()
+            .activate(|name| name != "watch-glob", &BTreeMap::new())
+            .fingerprint()
+            .to_owned()
+    };
+    let before = fingerprint();
+    project.write("pkg/mod.py", "value = 2\n");
+    assert_eq!(before, fingerprint());
+}
+
+#[test]
+fn invalid_watch_files_globs_fail_loading() {
+    let project = Project::new(&[(
+        "rules/watch.py",
+        &glob_watch_rule("watch-glob", "\"[invalid\","),
+    )]);
+    let message = format!("{:#}", project.load().unwrap_err());
+    assert!(message.contains("invalid watch_files glob"), "{message}");
+}
+
+#[test]
+fn watched_files_uses_the_static_prefix_of_globs() {
+    let project = Project::new(&[(
+        "rules/watch.py",
+        &glob_watch_rule(
+            "watch-glob",
+            "\"**/*.py\", \"src/**/*.py\", \"literal.txt\",",
+        ),
+    )]);
+    let rules = project.rules(&[]);
+    let watched: Vec<_> = rules.watched_files().collect();
+    let root = project.root();
+    assert_eq!(
+        watched,
+        [
+            root.to_path_buf(),
+            root.join("src"),
+            root.join("literal.txt"),
+        ]
     );
 }

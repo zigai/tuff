@@ -106,8 +106,8 @@ class Worker:
             file_path=file["path"],
             relative_path=file["rel_path"],
             root=self.root,
-            comments=file["comments"],
-            qualified_names=file["qualified_names"],
+            comments=file.get("comments"),
+            qualified_names=file.get("qualified_names"),
         )
         options_by_rule = file["options_by_rule"]
         for name in file["active_rules"]:
@@ -205,10 +205,16 @@ def _describe(rule: TuffRule, file: str) -> dict[str, Any]:
         raise PluginError(f"{label}: `description` must be a string")
     if not isinstance(rule.cacheable, bool):
         raise PluginError(f"{label}: `cacheable` must be a bool")
+    if not isinstance(rule.needs_qualified_names, bool):
+        raise PluginError(f"{label}: `needs_qualified_names` must be a bool")
+    if not isinstance(rule.needs_comments, bool):
+        raise PluginError(f"{label}: `needs_comments` must be a bool")
     entry: dict[str, Any] = {
         "name": rule.name,
         "description": rule.description,
         "cacheable": rule.cacheable,
+        "needs_qualified_names": rule.needs_qualified_names,
+        "needs_comments": rule.needs_comments,
         "path": file,
     }
     for field in _TUPLE_FIELDS:

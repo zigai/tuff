@@ -1,9 +1,10 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
+use globset::GlobBuilder;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
@@ -24,6 +25,7 @@ pub(crate) fn discover(directories: &[PathBuf]) -> Result<PluginFiles> {
             bail!("plugin directory {} does not exist", directory.display());
         }
         let walker = WalkDir::new(directory)
+            .follow_links(true)
             .sort_by_file_name()
             .into_iter()
             .filter_entry(|entry| {
@@ -126,7 +128,7 @@ pub(crate) fn manifest_key(
 /// differently from an empty file.
 pub(crate) fn hash_path(hasher: &mut Sha256, path: &Path) -> Result<()> {
     if path.is_dir() {
-        for entry in WalkDir::new(path).sort_by_file_name() {
+        for entry in WalkDir::new(path).follow_links(true).sort_by_file_name() {
             let entry = entry.with_context(|| format!("failed to read {}", path.display()))?;
             if entry.file_type().is_file() {
                 hash_field(hasher, entry.path().as_os_str().as_encoded_bytes());
@@ -144,6 +146,117 @@ pub(crate) fn hash_path(hasher: &mut Sha256, path: &Path) -> Result<()> {
         );
     } else {
         hash_field(hasher, b"missing");
+    }
+    Ok(())
+}
+
+pub(crate) fn is_glob(pattern: &str) -> bool {
+    pattern.contains(['*', '?', '[', '{'])
+}
+
+pub(crate) fn watched_root(root: &Path, pattern: &str) -> PathBuf {
+    if !is_glob(pattern) {
+        return root.join(pattern);
+    }
+    let mut prefix = PathBuf::new();
+    for component in Path::new(pattern).components() {
+        if is_glob(&component.as_os_str().to_string_lossy()) {
+            break;
+        }
+        prefix.push(component);
+    }
+    root.join(prefix)
+}
+
+fn is_skipped_watched_directory(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    matches!(
+        name.as_ref(),
+        ".git"
+            | ".hg"
+            | ".svn"
+            | ".venv"
+            | "venv"
+            | "ENV"
+            | "env"
+            | "__pycache__"
+            | ".ruff_cache"
+            | ".mypy_cache"
+            | ".pytest_cache"
+            | ".pyrefly"
+            | ".tox"
+            | ".nox"
+            | ".cache"
+            | "node_modules"
+            | "target"
+            | "build"
+            | "dist"
+    ) || name.ends_with(".egg-info")
+}
+
+pub(crate) fn hash_watched(hasher: &mut Sha256, root: &Path, pattern: &str) -> Result<()> {
+    if !is_glob(pattern) {
+        return hash_path(hasher, &root.join(pattern));
+    }
+    let matcher = GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .build()
+        .with_context(|| format!("invalid watch_files glob `{pattern}`"))?
+        .compile_matcher();
+    let base = watched_root(root, pattern);
+    if !base.exists() {
+        hash_field(hasher, b"missing");
+        return Ok(());
+    }
+    let now = SystemTime::now();
+    let walker = WalkDir::new(&base)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !entry.file_type().is_dir()
+                || !is_skipped_watched_directory(entry.file_name())
+        });
+    for entry in walker {
+        let entry = entry
+            .with_context(|| format!("failed to read watched files under {}", base.display()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let relative = entry
+            .path()
+            .strip_prefix(root)
+            .unwrap_or_else(|_| entry.path());
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        if !matcher.is_match(&relative) {
+            continue;
+        }
+        let metadata = fs::metadata(entry.path())
+            .with_context(|| format!("failed to read {}", entry.path().display()))?;
+        hash_field(hasher, relative.as_bytes());
+        hash_field(hasher, &metadata.len().to_le_bytes());
+        let modified = metadata.modified().ok();
+        let modified_nanos = modified
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_nanos());
+        hash_field(hasher, &modified_nanos.to_le_bytes());
+        // A modification timestamp within the filesystem clock's tick may not change,
+        // so recent files are hashed by contents as well.
+        let recent = match modified {
+            Some(modified) => match now.duration_since(modified) {
+                Ok(elapsed) => elapsed < Duration::from_secs(2),
+                Err(_) => true,
+            },
+            None => true,
+        };
+        if recent {
+            hash_field(
+                hasher,
+                &fs::read(entry.path())
+                    .with_context(|| format!("failed to read {}", entry.path().display()))?,
+            );
+        }
     }
     Ok(())
 }
@@ -216,5 +329,42 @@ mod tests {
         assert_eq!(before, key());
         fs::write(root.join("_shared.py"), "value = 2\n").unwrap();
         assert_ne!(before, key());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovers_symlinked_rule_files_and_subdirectories() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let outside = directory.path().join("outside");
+        let plugins = directory.path().join("plugins");
+        fs::create_dir_all(outside.join("nested")).unwrap();
+        fs::create_dir_all(&plugins).unwrap();
+        fs::write(outside.join("direct.py"), "").unwrap();
+        fs::write(outside.join("_helper.py"), "").unwrap();
+        fs::write(outside.join("nested/sub_rule.py"), "").unwrap();
+
+        symlink(outside.join("direct.py"), plugins.join("direct.py")).unwrap();
+        symlink(outside.join("_helper.py"), plugins.join("_helper.py")).unwrap();
+        symlink(outside.join("nested"), plugins.join("nested")).unwrap();
+
+        let files = discover(std::slice::from_ref(&plugins)).unwrap();
+        let relative = |paths: &[PathBuf]| {
+            paths
+                .iter()
+                .map(|path| {
+                    path.strip_prefix(&plugins)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(relative(&files.rules), ["direct.py", "nested/sub_rule.py"]);
+        assert_eq!(
+            relative(&files.all),
+            ["_helper.py", "direct.py", "nested/sub_rule.py"]
+        );
     }
 }

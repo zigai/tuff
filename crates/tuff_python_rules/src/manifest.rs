@@ -21,7 +21,15 @@ pub(crate) struct RuleManifest {
     pub(crate) node_kinds: Vec<String>,
     pub(crate) watch_files: Vec<String>,
     pub(crate) cacheable: bool,
+    #[serde(default = "default_true")]
+    pub(crate) needs_qualified_names: bool,
+    #[serde(default = "default_true")]
+    pub(crate) needs_comments: bool,
     pub(crate) path: PathBuf,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 const DIRECTORY: &str = "tuff-python-rules";
@@ -96,6 +104,8 @@ mod tests {
             node_kinds: Vec::new(),
             watch_files: Vec::new(),
             cacheable: true,
+            needs_qualified_names: true,
+            needs_comments: true,
             path: PathBuf::from("rule.py"),
         }
     }
