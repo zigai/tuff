@@ -233,6 +233,7 @@ where
         SourceCode::new(source),
         options.custom(),
         usize::from(options.line_width().value()),
+        options.indent_width().value() as usize,
     )
     .map_err(|_| FormatError::syntax_error("failed to build tuff custom layout plan"))?;
     let blank_lines = &options.custom().blank_lines;

@@ -2,8 +2,10 @@ use std::num::NonZeroU8;
 
 use ruff_formatter::format_element::TextWidth;
 use ruff_formatter::format_element::document::Document;
-use ruff_formatter::prelude::{space, text, token};
-use ruff_formatter::{Format, FormatElement, FormatOptions, FormatResult, Formatted};
+use ruff_formatter::prelude::{if_group_breaks, if_group_fits_on_line, space, text, token};
+use ruff_formatter::{
+    Buffer, Format, FormatElement, FormatOptions, FormatResult, Formatted, format_args, write,
+};
 use ruff_python_ast as ast;
 use ruff_python_ast::{AnyNodeRef, Expr, Stmt};
 use ruff_text_size::Ranged;
@@ -53,26 +55,33 @@ pub(crate) fn after_annotation_colon(
     f: &mut PyFormatter,
     subject: AnnotationSubject<'_>,
 ) -> FormatResult<()> {
-    let decision = match subject {
-        AnnotationSubject::ClassField(stmt) => f
-            .context()
-            .custom_layout()
-            .alignment
-            .class_fields
-            .get(&stmt.range()),
-        AnnotationSubject::FunctionParameter(parameter) => f
-            .context()
-            .custom_layout()
-            .alignment
-            .function_params
-            .get(&parameter.range()),
-    };
-
-    if let Some(decision) = decision
-        && decision.padding_after_separator > 0
-    {
-        let padding = " ".repeat(usize::from(decision.padding_after_separator));
-        text(&padding).fmt(f)?;
+    match subject {
+        AnnotationSubject::ClassField(stmt) => {
+            if let Some(decision) = f
+                .context()
+                .custom_layout()
+                .alignment
+                .class_fields
+                .get(&stmt.range())
+                && decision.padding_after_separator > 0
+            {
+                let padding = " ".repeat(usize::from(decision.padding_after_separator));
+                text(&padding).fmt(f)?;
+            }
+        }
+        AnnotationSubject::FunctionParameter(parameter) => {
+            if let Some(decision) = f
+                .context()
+                .custom_layout()
+                .alignment
+                .function_params
+                .get(&parameter.range())
+                && decision.padding_after_separator > 0
+            {
+                let padding = " ".repeat(usize::from(decision.padding_after_separator));
+                if_group_breaks(&text(&padding)).fmt(f)?;
+            }
+        }
     }
 
     Ok(())
@@ -122,7 +131,7 @@ pub(crate) fn before_default_equals(
         && decision.padding_after_separator > 0
     {
         let padding = " ".repeat(usize::from(decision.padding_after_separator));
-        text(&padding).fmt(f)?;
+        if_group_breaks(&text(&padding)).fmt(f)?;
     }
 
     Ok(())
@@ -144,28 +153,41 @@ pub(crate) fn dict_key_value_separator(
         .dict_values
         .get(&item.range());
 
-    if matches!(
-        f.context().custom_options().alignment.dict_alignment,
-        DictAlignmentMode::Colon
-    ) && let Some(decision) = decision
-    {
-        let padding = " ".repeat(usize::from(decision.padding_after_separator));
-        text(&padding).fmt(f)?;
+    match f.context().custom_options().alignment.dict_alignment {
+        DictAlignmentMode::Colon => {
+            if let Some(decision) = decision
+                && decision.padding_after_separator > 0
+            {
+                let padding = " ".repeat(usize::from(decision.padding_after_separator));
+                text(&padding).fmt(f)?;
+            }
+            token(":").fmt(f)?;
+            space().fmt(f)
+        }
+        DictAlignmentMode::Value => {
+            token(":").fmt(f)?;
+            separator_space(f, SeparatorSubject(item))
+        }
+        DictAlignmentMode::None => {
+            token(":").fmt(f)?;
+            if matches!(
+                f.context().custom_options().alignment.dict_values,
+                crate::custom::options::AlignmentMode::Enabled
+            ) {
+                separator_space(f, SeparatorSubject(item))
+            } else {
+                space().fmt(f)
+            }
+        }
     }
+}
 
-    token(":").fmt(f)?;
-
-    if matches!(
-        f.context().custom_options().alignment.dict_alignment,
-        DictAlignmentMode::Value
-    ) || matches!(
-        f.context().custom_options().alignment.dict_values,
-        crate::custom::options::AlignmentMode::Enabled
-    ) {
-        separator_space(f, SeparatorSubject(item))
-    } else {
-        space().fmt(f)
-    }
+pub(crate) fn has_aligned_keywords(f: &PyFormatter, arguments: &ast::Arguments) -> bool {
+    let aligned = &f.context().custom_layout().alignment.call_keyword_args;
+    arguments
+        .keywords
+        .iter()
+        .any(|keyword| aligned.contains_key(&keyword.range()))
 }
 
 pub(crate) fn keyword_separator(f: &mut PyFormatter, keyword: &ast::Keyword) -> FormatResult<()> {
@@ -177,9 +199,13 @@ pub(crate) fn keyword_separator(f: &mut PyFormatter, keyword: &ast::Keyword) -> 
         .get(&keyword.range())
     {
         let padding = " ".repeat(usize::from(decision.padding_after_separator) + 1);
-        text(&padding).fmt(f)?;
-        token("=").fmt(f)?;
-        space().fmt(f)
+        write!(
+            f,
+            [
+                if_group_breaks(&format_args![text(&padding), token("="), space()]),
+                if_group_fits_on_line(&token("=")),
+            ]
+        )
     } else {
         token("=").fmt(f)
     }
@@ -357,10 +383,7 @@ pub(crate) fn one_line_suite_layout(
     if !statement_comments.leading.is_empty()
         || !statement_comments.dangling.is_empty()
         || !statement_comments.trailing.is_empty()
-        || (matches!(
-            clause,
-            OneLineSuiteClause::Function | OneLineSuiteClause::Class
-        ) && f.context().comments().contains_comments(statement.into()))
+        || f.context().comments().contains_comments(statement.into())
     {
         return OneLineSuiteDecision::UseBlock;
     }

@@ -78,38 +78,28 @@ impl FormatNodeRule<ExprDict> for FormatExprDict {
             CollectionDecision::ForceExpanded => {
                 write!(f, [token("{"), block_indent(&format_pairs), token("}")])
             }
-            CollectionDecision::PreferCompact => collections::packed(
-                f,
-                "{",
-                "}",
-                items
-                    .iter()
-                    .map(|item| KeyValuePair::new(item).with_alignment(false)),
-                false,
-                false,
-            ),
-            CollectionDecision::CompactExpanded | CollectionDecision::Fill
-                if source_is_multiline
-                    || collection_layout == CollectionDecision::CompactExpanded =>
-            {
+            CollectionDecision::PreferCompact
+            | CollectionDecision::CompactExpanded
+            | CollectionDecision::Fill => {
+                let multiline = matches!(collection_layout, CollectionDecision::CompactExpanded)
+                    || (collection_layout == CollectionDecision::Fill && source_is_multiline);
+                let aligned = collection_layout == CollectionDecision::Fill;
                 collections::packed(
                     f,
                     "{",
                     "}",
-                    items.iter().map(|item| {
-                        KeyValuePair::new(item)
-                            .with_alignment(collection_layout == CollectionDecision::Fill)
-                    }),
-                    true,
+                    items
+                        .iter()
+                        .map(|item| KeyValuePair::new(item).with_alignment(aligned)),
+                    multiline,
                     false,
                 )
             }
-            CollectionDecision::UseRuffDefault
-            | CollectionDecision::Fill
-            | CollectionDecision::CompactExpanded
-            | CollectionDecision::PreserveInput => parenthesized("{", &format_pairs, "}")
-                .with_dangling_comments(open_parenthesis_comments)
-                .fmt(f),
+            CollectionDecision::UseRuffDefault | CollectionDecision::PreserveInput => {
+                parenthesized("{", &format_pairs, "}")
+                    .with_dangling_comments(open_parenthesis_comments)
+                    .fmt(f)
+            }
         }
     }
 }

@@ -1,13 +1,12 @@
-use ruff_formatter::{Argument, Arguments, FormatError, FormatOptions, write};
+use ruff_formatter::{Argument, Arguments, FormatError, write};
 use ruff_python_ast::AnyNodeRef;
 use ruff_python_ast::{
     ElifElseClause, ExceptHandlerExceptHandler, MatchCase, StmtClassDef, StmtFor, StmtFunctionDef,
     StmtIf, StmtMatch, StmtTry, StmtWhile, StmtWith, Suite,
 };
-use ruff_python_trivia::{SimpleToken, SimpleTokenKind, SimpleTokenizer, indentation_at_offset};
+use ruff_python_trivia::{SimpleToken, SimpleTokenKind, SimpleTokenizer};
 use ruff_source_file::LineRanges;
 use ruff_text_size::{Ranged, TextRange, TextSize};
-use unicode_width::UnicodeWidthChar;
 
 use crate::comments::{SourceComment, leading_alternate_branch_comments, trailing_comments};
 use crate::custom::hooks::{self, OneLineSuiteClause, OneLineSuiteDecision};
@@ -562,6 +561,15 @@ impl<'a, 'ast> FormatClause<'a, 'ast> {
         }
     }
 
+    fn clause_header_without_leading(&self) -> FormatClauseHeader<'a, 'ast> {
+        FormatClauseHeader {
+            header: self.header,
+            formatter: self.header_formatter,
+            leading_comments: None,
+            trailing_colon_comment: self.trailing_colon_comment,
+        }
+    }
+
     fn clause_body(&self) -> FormatClauseBody<'a> {
         clause_body(self.body, self.kind, self.trailing_colon_comment)
     }
@@ -604,22 +612,17 @@ impl<'ast> Format<PyFormatContext<'ast>> for FormatClause<'_, 'ast> {
                         self.body,
                         !self.trailing_colon_comment.is_empty(),
                     ) == OneLineSuiteDecision::PreferOneLine
-                }) && (matches!(
-                    self.header,
-                    ClauseHeader::Class(_) | ClauseHeader::Function(_)
-                ) || one_line_suite_source_fits(self.header, self.body, f)?)
-                {
+                }) {
                     let Some(statement) = self.body.first() else {
                         return write!(f, [self.clause_header(), self.clause_body()]);
                     };
-                    let header = self.clause_header().memoized();
+                    if let Some((leading_comments, last_node)) = self.leading_comments {
+                        leading_alternate_branch_comments(leading_comments, last_node).fmt(f)?;
+                    }
+                    let header = self.clause_header_without_leading().memoized();
                     // Comments and magic trailing commas can require a multiline header
                     // even when the combined source width is below the line limit.
-                    if matches!(
-                        self.header,
-                        ClauseHeader::Class(_) | ClauseHeader::Function(_)
-                    ) && header.inspect(f)?.will_break()
-                    {
+                    if header.inspect(f)?.will_break() {
                         return write!(f, [header, self.clause_body()]);
                     }
                     let one_line = format_with(|f| {
@@ -628,84 +631,36 @@ impl<'ast> Format<PyFormatContext<'ast>> for FormatClause<'_, 'ast> {
                     .memoized();
                     let block = format_with(|f| write!(f, [header, self.clause_body()]));
 
+                    let content = one_line.inspect(f)?;
+                    if hooks::one_line_definition_fits(f, content)? {
+                        return one_line.fmt(f);
+                    }
+
+                    // Preserve fitting string values, but also try the docstring
+                    // normalization that the block fallback would otherwise perform.
                     if matches!(
                         self.header,
                         ClauseHeader::Class(_) | ClauseHeader::Function(_)
-                    ) {
-                        let content = one_line.inspect(f)?;
+                    ) && let Some(docstring) =
+                        DocstringStmt::try_from_statement(statement, self.kind, f.context())
+                    {
+                        let normalized = format_with(|f| {
+                            write!(f, [header, space(), docstring, hard_line_break()])
+                        })
+                        .memoized();
+                        let content = normalized.inspect(f)?;
                         if hooks::one_line_definition_fits(f, content)? {
-                            return one_line.fmt(f);
+                            return normalized.fmt(f);
                         }
-
-                        // Preserve fitting string values, but also try the docstring
-                        // normalization that the block fallback would otherwise perform.
-                        if let Some(docstring) =
-                            DocstringStmt::try_from_statement(statement, self.kind, f.context())
-                        {
-                            let normalized = format_with(|f| {
-                                write!(f, [header, space(), docstring, hard_line_break()])
-                            })
-                            .memoized();
-                            let content = normalized.inspect(f)?;
-                            if hooks::one_line_definition_fits(f, content)? {
-                                return normalized.fmt(f);
-                            }
-                        }
-
-                        block.fmt(f)
-                    } else {
-                        best_fitting![one_line, block]
-                            .with_mode(BestFittingMode::AllLines)
-                            .fmt(f)
                     }
+
+                    block.fmt(f)
                 } else {
                     write!(f, [self.clause_header(), self.clause_body()])
                 }
             }
         }
     }
-}
-
-fn one_line_suite_source_fits(
-    header: ClauseHeader<'_>,
-    body: &Suite,
-    f: &PyFormatter,
-) -> FormatResult<bool> {
-    let source = f.context().source();
-    let header_range = header.range(source)?;
-    let Some(statement) = body.first() else {
-        return Ok(false);
-    };
-
-    let indentation = indentation_width_at_offset(header_range.start(), source);
-    let header_width = display_width(source[header_range].trim());
-    let body_width = display_width(source[statement.range()].trim());
-    let line_width = usize::from(f.options().line_width().value());
-
-    Ok(indentation + header_width + 1 + body_width <= line_width)
-}
-
-fn display_width(text: &str) -> usize {
-    text.chars().fold(0, |width, character| {
-        if character == '\t' {
-            width + 8 - width.rem_euclid(8)
-        } else {
-            width + UnicodeWidthChar::width(character).unwrap_or_default()
-        }
-    })
-}
-
-fn indentation_width_at_offset(offset: TextSize, source: &str) -> usize {
-    indentation_at_offset(offset, source)
-        .unwrap_or_default()
-        .chars()
-        .fold(0, |width, character| {
-            if character == '\t' {
-                width + 8 - width.rem_euclid(8)
-            } else {
-                width + 1
-            }
-        })
 }
 
 fn one_line_suite_clause(value: ClauseHeader<'_>) -> Option<OneLineSuiteClause> {

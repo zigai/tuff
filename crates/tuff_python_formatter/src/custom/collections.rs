@@ -243,10 +243,15 @@ pub(crate) fn delete(item: &StmtDelete, f: &mut PyFormatter) -> FormatResult<boo
     );
     if !matches!(
         layout,
-        CollectionDecision::PreferCompact | CollectionDecision::CompactExpanded
+        CollectionDecision::PreferCompact
+            | CollectionDecision::CompactExpanded
+            | CollectionDecision::Fill
     ) {
         return Ok(false);
     }
+    let source_is_multiline = f.context().source()[item.range()].contains('\n');
+    let multiline = matches!(layout, CollectionDecision::CompactExpanded)
+        || (layout == CollectionDecision::Fill && source_is_multiline);
     packed(
         f,
         "(",
@@ -254,8 +259,8 @@ pub(crate) fn delete(item: &StmtDelete, f: &mut PyFormatter) -> FormatResult<boo
         item.targets
             .iter()
             .map(|target| Element(target, CollectionSubject::Tuple)),
-        layout == CollectionDecision::CompactExpanded,
-        true,
+        multiline,
+        !multiline,
     )?;
     Ok(true)
 }

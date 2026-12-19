@@ -94,6 +94,15 @@ impl FormatNodeRule<Arguments> for FormatArguments {
         let comments = f.context().comments().clone();
         let dangling_comments = comments.dangling(item);
 
+        if hooks::has_aligned_keywords(f, item) {
+            return write!(
+                f,
+                [parenthesized("(", &all_arguments, ")")
+                    .with_hugging(is_arguments_huggable(item, f.context()))
+                    .with_dangling_comments(dangling_comments)]
+            );
+        }
+
         write!(
             f,
             [

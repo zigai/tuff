@@ -130,6 +130,7 @@ pub(crate) fn build_layout_plan(
     source: SourceCode<'_>,
     options: &TuffCustomOptions,
     line_width: usize,
+    indent_width: usize,
 ) -> Result<TuffLayoutPlan, CustomLayoutError> {
     let _ = tokens;
 
@@ -166,15 +167,16 @@ pub(crate) fn build_layout_plan(
     }
 
     if matches!(options.alignment.function_params, AlignmentMode::Enabled) {
-        analyze_function_params(
-            &module.body,
+        FunctionParamAnalysis {
             comments,
             source,
-            &index,
+            index: &index,
             options,
             line_width,
-            &mut plan.alignment,
-        );
+            indent_width,
+            plan: &mut plan.alignment,
+        }
+        .analyze_scope(&module.body, FunctionContext::Module);
     }
 
     if matches!(options.alignment.assignments, AlignmentMode::Enabled) {
@@ -674,32 +676,13 @@ fn is_schema_class(class_def: &ast::StmtClassDef, include_typeddict: bool) -> bo
         })
 }
 
-fn analyze_function_params(
-    body: &[Stmt],
-    comments: &Comments<'_>,
-    source: SourceCode<'_>,
-    index: &LineIndex,
-    options: &TuffCustomOptions,
-    line_width: usize,
-    plan: &mut AlignmentPlan,
-) {
-    FunctionParamAnalysis {
-        comments,
-        source,
-        index,
-        options,
-        line_width,
-        plan,
-    }
-    .analyze_scope(body, FunctionContext::Module);
-}
-
 struct FunctionParamAnalysis<'a, 'src> {
     comments: &'a Comments<'src>,
     source: SourceCode<'src>,
     index: &'a LineIndex,
     options: &'a TuffCustomOptions,
     line_width: usize,
+    indent_width: usize,
     plan: &'a mut AlignmentPlan,
 }
 
@@ -720,6 +703,7 @@ impl FunctionParamAnalysis<'_, '_> {
                             self.index,
                             self.options,
                             self.line_width,
+                            self.indent_width,
                             self.plan,
                         );
                     }
@@ -758,6 +742,7 @@ fn function_param_scope_matches(
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn analyze_parameters(
     parameters: &ast::Parameters,
     comments: &Comments<'_>,
@@ -765,10 +750,15 @@ fn analyze_parameters(
     index: &LineIndex,
     options: &TuffCustomOptions,
     line_width: usize,
+    indent_width: usize,
     plan: &mut AlignmentPlan,
 ) {
+    let parameter_indent =
+        line_indent_width(parameters.start(), source.as_str(), indent_width) + indent_width;
+
     analyze_parameter_with_defaults(
         parameters.posonlyargs.iter(),
+        parameter_indent,
         comments,
         source.as_str(),
         index,
@@ -778,6 +768,7 @@ fn analyze_parameters(
     );
     analyze_parameter_with_defaults(
         parameters.args.iter(),
+        parameter_indent,
         comments,
         source.as_str(),
         index,
@@ -791,6 +782,7 @@ fn analyze_parameters(
             parameter,
             None,
             parameter.range(),
+            parameter_indent,
             comments,
             source.as_str(),
             index,
@@ -801,6 +793,7 @@ fn analyze_parameters(
 
     analyze_parameter_with_defaults(
         parameters.kwonlyargs.iter(),
+        parameter_indent,
         comments,
         source.as_str(),
         index,
@@ -814,6 +807,7 @@ fn analyze_parameters(
             parameter,
             None,
             parameter.range(),
+            parameter_indent,
             comments,
             source.as_str(),
             index,
@@ -823,8 +817,10 @@ fn analyze_parameters(
     flush_parameter_group(&mut kwarg_group, options, line_width, plan);
 }
 
+#[expect(clippy::too_many_arguments)]
 fn analyze_parameter_with_defaults<'a>(
     parameters: impl Iterator<Item = &'a ast::ParameterWithDefault>,
+    parameter_indent: usize,
     comments: &Comments<'_>,
     source: &str,
     index: &LineIndex,
@@ -851,6 +847,7 @@ fn analyze_parameter_with_defaults<'a>(
             parameter,
             parameter_with_default.default.as_deref(),
             parameter_with_default.range(),
+            parameter_indent,
             comments,
             source,
             index,
@@ -875,6 +872,7 @@ fn parameter_candidate(
     parameter: &ast::Parameter,
     default: Option<&ast::Expr>,
     containing_range: TextRange,
+    parameter_indent: usize,
     comments: &Comments<'_>,
     source: &str,
     index: &LineIndex,
@@ -898,7 +896,8 @@ fn parameter_candidate(
         containing_range,
         name_width: display_width(parameter.name.as_str()),
         annotation_width: display_width_source(&source[annotation.range()]),
-        line_width: display_width_for_line(containing_range, source),
+        // Measure the width each parameter occupies after the signature breaks onto separate lines.
+        line_width: parameter_indent + normalized_display_width(&source[containing_range]),
         has_default: default.is_some(),
     })
 }
@@ -1240,12 +1239,7 @@ fn analyze_call_keywords(
     line_width: usize,
     plan: &mut AlignmentPlan,
 ) {
-    if !source.as_str()[call.arguments.range()].contains('\n') {
-        return;
-    }
-
     let mut group = Vec::new();
-    let mut previous_keyword_line = None;
 
     for arg_or_keyword in call.arguments.iter_source_order() {
         match arg_or_keyword {
@@ -1253,18 +1247,7 @@ fn analyze_call_keywords(
                 if let Some(candidate) =
                     keyword_candidate(keyword, comments, source.as_str(), index)
                 {
-                    let keyword_line = line_start_offset(candidate.range.start(), source.as_str());
-                    if previous_keyword_line == Some(keyword_line) {
-                        flush_separator_group(
-                            &mut group,
-                            options,
-                            line_width,
-                            &mut plan.call_keyword_args,
-                        );
-                    } else {
-                        group.push(candidate);
-                    }
-                    previous_keyword_line = Some(keyword_line);
+                    group.push(candidate);
                 } else {
                     flush_separator_group(
                         &mut group,
@@ -1276,7 +1259,6 @@ fn analyze_call_keywords(
             }
             ast::ArgOrKeyword::Arg(_) => {
                 flush_separator_group(&mut group, options, line_width, &mut plan.call_keyword_args);
-                previous_keyword_line = None;
             }
         }
     }
@@ -2236,6 +2218,25 @@ fn line_start_offset(position: ruff_text_size::TextSize, source: &str) -> usize 
     source[..start]
         .rfind('\n')
         .map_or(0, |index| index.saturating_add(1))
+}
+
+fn line_indent_width(
+    position: ruff_text_size::TextSize,
+    source: &str,
+    indent_width: usize,
+) -> usize {
+    let line_start = line_start_offset(position, source);
+    let step = indent_width.max(1);
+    source[line_start..]
+        .chars()
+        .take_while(|character| matches!(character, ' ' | '\t'))
+        .fold(0, |width, character| {
+            if character == '\t' {
+                width + step - (width % step)
+            } else {
+                width + 1
+            }
+        })
 }
 
 fn normalized_display_width(source: &str) -> usize {

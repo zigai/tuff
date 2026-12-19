@@ -582,3 +582,66 @@ fn existing_stub_collapsing_is_unchanged() {
         ),
     );
 }
+
+#[test]
+fn with_multiline_header_collapses_on_first_run() {
+    let source = "with ctx(\n    f\"{value}\"\n) as handle:\n    pass\n";
+    let expected = "with ctx(f\"{value}\") as handle: pass\n";
+    assert_stable(
+        source,
+        expected,
+        one_line_suite_options(
+            vec![OneLineSuiteClause::With],
+            vec![OneLineSuiteStatement::Pass],
+        ),
+    );
+}
+
+#[test]
+fn match_case_uses_body_indent_for_one_line_check() {
+    let source = "match subject:\n    case x:\n        return compute_default_value(x, 10)\n";
+    let options = one_line_suite_options(
+        vec![OneLineSuiteClause::MatchCase],
+        vec![OneLineSuiteStatement::Return],
+    )
+    .with_line_width(LineWidth::try_from(45).unwrap());
+
+    assert_stable(source, source, options);
+}
+
+#[test]
+fn commented_elif_branch_preserves_leading_comment_and_collapses() {
+    let source = "if first:\n    pass\n# between branches\nelif second:\n    pass\n";
+    let expected = "if first: pass\n# between branches\nelif second: pass\n";
+    assert_stable(
+        source,
+        expected,
+        one_line_suite_options(
+            vec![OneLineSuiteClause::If, OneLineSuiteClause::Elif],
+            vec![OneLineSuiteStatement::Pass],
+        ),
+    );
+}
+
+#[test]
+fn one_line_suite_fallback_preserves_interior_statement_comments() {
+    let if_source = "if cond:\n    return [\n        1,  # keep inner comment\n    ]\n";
+    assert_stable(
+        if_source,
+        if_source,
+        one_line_suite_options(
+            vec![OneLineSuiteClause::If],
+            vec![OneLineSuiteStatement::Return],
+        ),
+    );
+
+    let with_source = "with ctx():\n    value = (\n        1,  # keep tuple comment\n    )\n";
+    assert_stable(
+        with_source,
+        with_source,
+        one_line_suite_options(
+            vec![OneLineSuiteClause::With],
+            vec![OneLineSuiteStatement::Assignment],
+        ),
+    );
+}

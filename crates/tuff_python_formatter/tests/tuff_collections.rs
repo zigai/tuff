@@ -529,3 +529,53 @@ fn compact_template_tuple_does_not_introduce_parentheses() {
     assert_eq!(formatted, source);
     assert_eq!(format_with_custom(&formatted, custom), formatted);
 }
+
+#[test]
+fn fill_single_line_overflow_collections_are_stable_across_runs() {
+    let mut custom = TuffCustomOptions::default();
+    custom.collections.lists.layout = CollectionLayout::Fill;
+    custom.collections.tuples.layout = CollectionLayout::Fill;
+    custom.collections.sets.layout = CollectionLayout::Fill;
+    custom.collections.dicts.layout = CollectionLayout::Fill;
+
+    for (source, expected, width) in [
+        (
+            "return a, b, c.encode(\"utf-8\")\n",
+            "return (\n    a, b,\n    c.encode(\"utf-8\"),\n)\n",
+            24,
+        ),
+        (
+            "for first_item, second_item, third_item in items:\n    pass\n",
+            "for (\n    first_item, second_item,\n    third_item,\n) in items:\n    pass\n",
+            32,
+        ),
+        ("del a, b, c\n", "del a, b, c\n", 32),
+        (
+            "del first_item, second_item, third_item\n",
+            "del (\n    first_item, second_item,\n    third_item,\n)\n",
+            32,
+        ),
+        (
+            "values = [111, 222, 333, 444, 555, 666]\n",
+            "values = [\n    111, 222, 333, 444,\n    555, 666,\n]\n",
+            24,
+        ),
+        (
+            "values = {111, 222, 333, 444, 555, 666}\n",
+            "values = {\n    111, 222, 333, 444,\n    555, 666,\n}\n",
+            24,
+        ),
+        (
+            "values = {1: 111, 2: 222, 3: 333, 4: 444}\n",
+            "values = {\n    1: 111, 2: 222,\n    3: 333, 4: 444,\n}\n",
+            24,
+        ),
+    ] {
+        let formatted = format_at_width(source, custom.clone(), width);
+        assert_eq!(formatted, expected);
+        assert_eq!(
+            format_at_width(&formatted, custom.clone(), width),
+            formatted
+        );
+    }
+}

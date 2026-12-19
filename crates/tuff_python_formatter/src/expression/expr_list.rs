@@ -58,35 +58,26 @@ impl FormatNodeRule<ExprList> for FormatExprList {
             CollectionDecision::ForceExpanded => {
                 write!(f, [token("["), block_indent(&items), token("]")])
             }
-            CollectionDecision::PreferCompact => collections::packed(
-                f,
-                "[",
-                "]",
-                elts.iter()
-                    .map(|element| Element(element, CollectionSubject::List)),
-                false,
-                false,
-            ),
-            CollectionDecision::CompactExpanded | CollectionDecision::Fill
-                if source_is_multiline
-                    || collection_layout == CollectionDecision::CompactExpanded =>
-            {
+            CollectionDecision::PreferCompact
+            | CollectionDecision::CompactExpanded
+            | CollectionDecision::Fill => {
+                let multiline = matches!(collection_layout, CollectionDecision::CompactExpanded)
+                    || (collection_layout == CollectionDecision::Fill && source_is_multiline);
                 collections::packed(
                     f,
                     "[",
                     "]",
                     elts.iter()
                         .map(|element| Element(element, CollectionSubject::List)),
-                    true,
+                    multiline,
                     false,
                 )
             }
-            CollectionDecision::UseRuffDefault
-            | CollectionDecision::Fill
-            | CollectionDecision::CompactExpanded
-            | CollectionDecision::PreserveInput => parenthesized("[", &items, "]")
-                .with_dangling_comments(dangling)
-                .fmt(f),
+            CollectionDecision::UseRuffDefault | CollectionDecision::PreserveInput => {
+                parenthesized("[", &items, "]")
+                    .with_dangling_comments(dangling)
+                    .fmt(f)
+            }
         }
     }
 }

@@ -1585,3 +1585,45 @@ from app.errors import YtupUpstreamUploadError as UploadError
     assert_eq!(formatted, expected);
     assert_eq!(format(&formatted, options), formatted);
 }
+
+#[test]
+fn dict_colon_alignment_ignores_legacy_dict_values() {
+    let source = "payload = {\n    \"a\": 1,\n    \"long_key\": 2,\n}\n";
+    let expected = "payload = {\n    \"a\"       : 1,\n    \"long_key\": 2,\n}\n";
+
+    let mut custom = TuffCustomOptions::default();
+    custom.alignment.dict_values = AlignmentMode::Enabled;
+    custom.alignment.dict_alignment = DictAlignmentMode::Colon;
+    let options = PyFormatOptions::default().with_custom(custom);
+    let formatted = format(source, options.clone());
+
+    assert_eq!(formatted, expected);
+    assert_eq!(format(&formatted, options), formatted);
+}
+
+#[test]
+fn long_single_line_signature_aligns_on_first_run() {
+    let source =
+        "def send(host: str = \"x\", flag: bool = True, timeout_ms: int = 10) -> None:\n    pass\n";
+    let expected = "def send(\n    host:       str  = \"x\",\n    flag:       bool = True,\n    timeout_ms: int  = 10,\n) -> None:\n    pass\n";
+
+    let mut custom = TuffCustomOptions::default();
+    custom.alignment.function_params = AlignmentMode::Enabled;
+    let options = PyFormatOptions::default()
+        .with_line_width(LineWidth::try_from(50).unwrap())
+        .with_custom(custom);
+    let formatted = format(source, options.clone());
+
+    assert_eq!(formatted, expected);
+    assert_eq!(format(&formatted, options), formatted);
+}
+
+#[test]
+fn short_single_line_signature_stays_unpadded() {
+    let source = "def send(host: str = \"x\", verbose: bool = True) -> None:\n    pass\n";
+    let options = function_param_alignment_options();
+    let formatted = format(source, options.clone());
+
+    assert_eq!(formatted, source);
+    assert_eq!(format(&formatted, options), formatted);
+}

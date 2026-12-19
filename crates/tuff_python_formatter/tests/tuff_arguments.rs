@@ -237,3 +237,28 @@ fn packing_does_not_affect_docstring_code() {
         result
     );
 }
+
+#[test]
+fn call_keyword_alignment_is_stable_across_runs() {
+    let mut custom = TuffCustomOptions::default();
+    custom.alignment.call_keyword_args = AlignmentMode::Enabled;
+
+    check(
+        "result = configure(host=\"localhost\", timeout_seconds=30)\n",
+        "result = configure(\n    host            = \"localhost\",\n    timeout_seconds = 30,\n)\n",
+        custom.clone(),
+        45,
+    );
+    check(
+        "result = configure(host=\"localhost\", port=80)\n",
+        "result = configure(host=\"localhost\", port=80)\n",
+        custom.clone(),
+        88,
+    );
+    check(
+        "result = configure(\n    host=\"localhost\", timeout=30,\n    retry_attempts=3,\n)\n",
+        "result = configure(\n    host           = \"localhost\",\n    timeout        = 30,\n    retry_attempts = 3,\n)\n",
+        custom,
+        88,
+    );
+}

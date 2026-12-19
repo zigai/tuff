@@ -2,7 +2,7 @@ use ruff_formatter::{format_args, write};
 use ruff_python_ast::StmtMatch;
 
 use crate::comments::leading_alternate_branch_comments;
-use crate::context::{NodeLevel, WithNodeLevel};
+use crate::context::{NodeLevel, WithIndentLevel, WithNodeLevel};
 use crate::custom::blank_lines;
 use crate::expression::maybe_parenthesize_expression;
 use crate::expression::parentheses::Parenthesize;
@@ -46,7 +46,19 @@ impl FormatNodeRule<StmtMatch> for FormatStmtMatch {
         };
 
         // The new level is for the `case` nodes.
-        let mut f = WithNodeLevel::new(NodeLevel::CompoundStatement, f);
+        let f = WithNodeLevel::new(NodeLevel::CompoundStatement, f);
+        let indent_level = if f
+            .context()
+            .custom_options()
+            .one_line_suites
+            .mode
+            .is_disabled()
+        {
+            f.context().indent_level()
+        } else {
+            f.context().indent_level().increment()
+        };
+        let mut f = WithIndentLevel::new(indent_level, f);
 
         write!(f, [block_indent(&first.format())])?;
         let mut last_case = first;

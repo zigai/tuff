@@ -192,21 +192,18 @@ impl FormatNodeRule<ExprTuple> for FormatExprTuple {
             }
             _ if should_fill_tuple(item, self.parentheses, *is_parenthesized, f) => {
                 let layout = tuple_collection_layout(item, f);
-                let optional = matches!(
-                    layout,
-                    CollectionDecision::PreferCompact | CollectionDecision::CompactExpanded
-                ) && (!*is_parenthesized
-                    || self.parentheses == TupleParentheses::NeverPreserve);
+                let source_is_multiline = f.context().source()[item.range()].contains('\n');
+                let multiline = matches!(layout, CollectionDecision::CompactExpanded)
+                    || (layout == CollectionDecision::Fill && source_is_multiline);
+                let optional = !multiline
+                    && (!*is_parenthesized || self.parentheses == TupleParentheses::NeverPreserve);
                 collections::packed(
                     f,
                     "(",
                     ")",
                     elts.iter()
                         .map(|element| Element(element, CollectionSubject::Tuple)),
-                    matches!(
-                        layout,
-                        CollectionDecision::Fill | CollectionDecision::CompactExpanded
-                    ),
+                    multiline,
                     optional,
                 )
             }
@@ -272,12 +269,13 @@ fn should_fill_tuple(
 ) -> bool {
     let layout = tuple_collection_layout(item, f);
     // For-loop targets may acquire parentheses when they overflow. Pack them on
-    // the first pass too, but leave the existing Fill and subscript/comprehension
-    // rules unchanged.
+    // the first pass too, while leaving subscript/comprehension rules unchanged.
     let compact_for_target = parentheses == TupleParentheses::NeverPreserve
         && matches!(
             layout,
-            CollectionDecision::PreferCompact | CollectionDecision::CompactExpanded
+            CollectionDecision::PreferCompact
+                | CollectionDecision::CompactExpanded
+                | CollectionDecision::Fill
         );
     if !is_parenthesized
         && !matches!(
@@ -289,11 +287,12 @@ fn should_fill_tuple(
         return false;
     }
 
-    match layout {
-        CollectionDecision::PreferCompact | CollectionDecision::CompactExpanded => true,
-        CollectionDecision::Fill => f.context().source()[item.range()].contains('\n'),
-        _ => false,
-    }
+    matches!(
+        layout,
+        CollectionDecision::PreferCompact
+            | CollectionDecision::CompactExpanded
+            | CollectionDecision::Fill
+    )
 }
 
 fn tuple_collection_layout(item: &ExprTuple, f: &PyFormatter) -> CollectionDecision {
