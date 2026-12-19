@@ -375,24 +375,21 @@ impl Rule {
         }
     }
 
-    /// Return the URL for the rule documentation.
-    pub fn url(&self) -> String {
+    /// Return the URL for the rule documentation, if one is published.
+    pub fn url(&self) -> Option<String> {
         if self
             .noqa_code()
             .is_some_and(|code| code.to_string().starts_with("TUF"))
         {
-            return format!(
-                "https://github.com/zigai/tuff/blob/main/docs/rules/{}.md",
-                self.name()
-            );
+            return None;
         }
         // Every rule has documentation. Calling `explanation()` here would retain all
         // documentation strings in binaries that only need the URLs.
-        format!(
+        Some(format!(
             "{}/rules/{name}",
             env!("CARGO_PKG_HOMEPAGE"),
             name = self.name()
-        )
+        ))
     }
 
     pub fn name(&self) -> LintName {
@@ -427,7 +424,7 @@ impl Rule {
 }
 
 /// Pairs of checks that shouldn't be enabled together.
-pub const INCOMPATIBLE_CODES: &[(Rule, Rule, &str); 2] = &[
+pub const INCOMPATIBLE_CODES: &[(Rule, Rule, &str); 3] = &[
     (
         Rule::BlankLineBeforeClassDocstring,
         Rule::IncorrectBlankLineBeforeClassDocstring,
@@ -441,6 +438,13 @@ pub const INCOMPATIBLE_CODES: &[(Rule, Rule, &str); 2] = &[
         "`multiline-docstring-summary-on-separate-line` (D212) and \
          `multiline-docstring-summary-on-first-line` (D213) are incompatible. \
          Ignoring `multiline-docstring-summary-on-first-line`.",
+    ),
+    (
+        Rule::BlankLineBeforeUnrelatedBlock,
+        Rule::BlockHeaderCuddleStrict,
+        "`blank-line-before-unrelated-block` (TUF105) and \
+         `block-header-cuddle-strict` (TUF106) are incompatible. \
+         Ignoring `block-header-cuddle-strict`.",
     ),
 ];
 
@@ -596,5 +600,11 @@ mod tests {
             &sorted[..],
             "Linters are not sorted alphabetically (case insensitive)"
         );
+    }
+
+    #[test]
+    fn native_rule_urls_are_omitted() {
+        assert_eq!(Rule::ForbiddenCall.url(), None);
+        assert!(Rule::UnusedImport.url().is_some());
     }
 }

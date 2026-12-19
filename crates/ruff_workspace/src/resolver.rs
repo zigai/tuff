@@ -727,12 +727,15 @@ impl ParallelVisitor for PythonFilesVisitor<'_, '_> {
 
         match result {
             Ok(entry) => {
-                // Ignore directories
+                // Ignore directories and non-regular files (such as FIFOs or sockets) while keeping
+                // broken symlinks so they still surface as E902 read errors.
                 let resolved = if entry.file_type().is_none_or(|ft| ft.is_dir()) {
                     None
                 } else if entry.depth() == 0 {
                     // Accept all files that are passed-in directly.
                     Some(ResolvedFile::Root(entry.into_path()))
+                } else if !is_regular_or_broken_symlink(entry.path(), entry.file_type()) {
+                    None
                 } else {
                     // Otherwise, check if the file is included.
                     let path = entry.path();
@@ -811,6 +814,22 @@ impl ResolvedFile {
     pub fn is_root(&self) -> bool {
         matches!(self, ResolvedFile::Root(_))
     }
+}
+
+fn is_regular_or_broken_symlink(path: &Path, file_type: Option<std::fs::FileType>) -> bool {
+    let Some(file_type) = file_type else {
+        return false;
+    };
+    if file_type.is_file() {
+        return true;
+    }
+    if file_type.is_symlink() {
+        return match std::fs::metadata(path) {
+            Ok(metadata) => metadata.is_file(),
+            Err(_) => true,
+        };
+    }
+    false
 }
 
 /// Return `true` if the Python file at [`Path`] is _not_ excluded.

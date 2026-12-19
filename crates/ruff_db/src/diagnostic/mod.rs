@@ -1371,7 +1371,7 @@ pub struct RuleMetadata {
     /// The rule's full documentation.
     pub description: Cow<'static, str>,
     /// The URL of the rule's documentation.
-    pub help_url: String,
+    pub help_url: Option<String>,
     /// The linter that defines the rule, if applicable.
     pub linter: Option<&'static str>,
     /// The rule's severity before configuration overrides, if one is declared.

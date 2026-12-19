@@ -2761,7 +2761,7 @@ watermelon
                                     name,
                                     summary: name.as_str(),
                                     description: format!("Documentation for `{name}`.").into(),
-                                    help_url: format!("https://ty.dev/rules#{name}"),
+                                    help_url: Some(format!("https://ty.dev/rules#{name}")),
                                     linter: Some("example"),
                                     default_severity: Some(Severity::Error),
                                     enabled_by_default: true,

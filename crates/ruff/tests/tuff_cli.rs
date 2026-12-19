@@ -1542,3 +1542,243 @@ fn python_rule_names_must_not_shadow_other_rules() {
         assert!(stderr.contains(expected), "{stderr}");
     }
 }
+
+#[test]
+fn collection_threshold_does_not_override_other_layouts() {
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/config-tests");
+    fs::create_dir_all(&base).unwrap();
+    let directory = tempfile::tempdir_in(base).unwrap();
+    let root = directory.path();
+    fs::write(
+        root.join("tuff.toml"),
+        "[format.collections.lists]\nlayout = 'ruff-default'\nthreshold = 2\n[format.collections.tuples]\nlayout = 'force-expanded'\nthreshold = 5\n[format.collections.sets]\nlayout = 'expand-if-more-than'\nthreshold = 3\n",
+    )
+    .unwrap();
+    let child = root.join("child");
+    fs::create_dir(&child).unwrap();
+    fs::write(
+        child.join("tuff.toml"),
+        "extend = '../tuff.toml'\n[format.collections.lists]\nthreshold = 1\n[format.collections.tuples]\nthreshold = 10\n[format.collections.sets]\nthreshold = 2\n",
+    )
+    .unwrap();
+    let path = child.join("sample.py");
+    fs::write(
+        &path,
+        "items = [1, 2, 3, 4]\npair = (1, 2)\ntags = {1, 2, 3}\n",
+    )
+    .unwrap();
+
+    let output = tuff().arg("format").arg(&path).output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "items = [1, 2, 3, 4]\npair = (\n    1,\n    2,\n)\ntags = {\n    1,\n    2,\n    3,\n}\n"
+    );
+}
+
+#[test]
+fn tuf_prefix_selection_resolves_spacing_conflict() {
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/config-tests");
+    fs::create_dir_all(&base).unwrap();
+    let directory = tempfile::tempdir_in(base).unwrap();
+    let root = directory.path();
+    let path = root.join("sample.py");
+    fs::write(&path, "a = 1\nif b:\n    pass\n").unwrap();
+
+    let output = tuff()
+        .current_dir(root)
+        .args([
+            "check",
+            "--isolated",
+            "--no-cache",
+            "--select",
+            "TUF",
+            "--output-format",
+            "json",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        matches!(output.status.code(), Some(0 | 1)),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("TUF105") && stderr(&output).contains("TUF106"),
+        "{}",
+        stderr(&output)
+    );
+
+    let isolated_strict = tuff()
+        .current_dir(root)
+        .args([
+            "check",
+            "--isolated",
+            "--no-cache",
+            "--select",
+            "TUF",
+            "--ignore",
+            "TUF105",
+            "--output-format",
+            "json",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        isolated_strict.status.code(),
+        Some(1),
+        "{}",
+        stderr(&isolated_strict)
+    );
+    let reports: serde_json::Value = serde_json::from_slice(&isolated_strict.stdout).unwrap();
+    assert!(
+        reports
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|report| report["code"] == "TUF106"),
+        "{reports}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_regular_fifos_are_skipped_without_blocking() {
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/config-tests");
+    fs::create_dir_all(&base).unwrap();
+    let directory = tempfile::tempdir_in(base).unwrap();
+    let root = directory.path();
+    fs::write(root.join("tuff.toml"), "[lint]\n").unwrap();
+    fs::write(root.join("app.py"), "x = 1\n").unwrap();
+    let pipe = root.join("pipe.py");
+    let mkfifo = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(mkfifo.success());
+
+    let check_dir = tuff()
+        .current_dir(root)
+        .args(["check", "--isolated", "--no-cache"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert_eq!(check_dir.status.code(), Some(0), "{}", stderr(&check_dir));
+
+    let format_dir = tuff()
+        .current_dir(root)
+        .args(["format", "--no-cache"])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(format_dir.status.success(), "{}", stderr(&format_dir));
+
+    let check_pipe = tuff()
+        .current_dir(root)
+        .args(["check", "--isolated", "--no-cache"])
+        .arg(&pipe)
+        .output()
+        .unwrap();
+    assert!(!check_pipe.status.success());
+}
+
+#[test]
+fn native_rule_diagnostics_omit_untracked_urls() {
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/config-tests");
+    fs::create_dir_all(&base).unwrap();
+    let directory = tempfile::tempdir_in(base).unwrap();
+    let root = directory.path();
+    let path = root.join("sample.py");
+    fs::write(&path, "if cond:\n    work()\nother()\n").unwrap();
+
+    for format in ["json", "sarif", "rdjson"] {
+        let output = tuff()
+            .current_dir(root)
+            .args([
+                "check",
+                "--isolated",
+                "--no-cache",
+                "--select",
+                "TUF101",
+                "--output-format",
+                format,
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        match format {
+            "json" => {
+                let items = parsed.as_array().unwrap();
+                assert!(!items.is_empty());
+                assert!(items.iter().all(|item| item["url"].is_null()), "{parsed}");
+            }
+            "sarif" => {
+                let rules = parsed["runs"][0]["tool"]["driver"]["rules"]
+                    .as_array()
+                    .unwrap();
+                assert!(!rules.is_empty());
+                assert!(
+                    rules.iter().all(|rule| rule.get("helpUri").is_none()),
+                    "{parsed}"
+                );
+            }
+            "rdjson" => {
+                let diagnostics = parsed["diagnostics"].as_array().unwrap();
+                assert!(!diagnostics.is_empty());
+                assert!(
+                    diagnostics
+                        .iter()
+                        .all(|diag| diag["code"].get("url").is_none()),
+                    "{parsed}"
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_paths_expand_tilde_and_environment_variables() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/config-tests");
+    fs::create_dir_all(&base).unwrap();
+    let directory = tempfile::tempdir_in(base).unwrap();
+    let root = directory.path();
+    let home = root.join("fake_home");
+    let bin = home.join("bin");
+    let custom_rules = root.join("custom_rules");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&custom_rules).unwrap();
+    fs::write(custom_rules.join("rules.py"), PYTHON_RULES).unwrap();
+    let wrapper = bin.join("python");
+    fs::write(&wrapper, "#!/bin/sh\nexec python3 \"$@\"\n").unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        root.join("pyproject.toml"),
+        "[tool.ruff.lint]\nselect = []\n[tool.tuff.lint]\nplugin-dirs = ['$TUFF_RULE_DIR']\npython = '~/bin/python'\nenable = ['no-print']\n",
+    )
+    .unwrap();
+    fs::write(root.join("app.py"), "print(1)\n").unwrap();
+
+    let output = tuff()
+        .current_dir(root)
+        .env("HOME", &home)
+        .env("TUFF_RULE_DIR", &custom_rules)
+        .args(["check", "--no-cache", "--output-format", "json", "app.py"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let reports: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        reports
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|report| report["code"] == "no-print"),
+        "{reports}"
+    );
+}

@@ -129,7 +129,8 @@ struct SarifRule<'a> {
     default_configuration: SarifReportingConfiguration,
     full_description: SarifMessage<'a>,
     help: SarifMessage<'a>,
-    help_uri: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    help_uri: Option<&'a str>,
     id: &'a str,
     properties: SarifProperties<'a>,
     short_description: SarifMessage<'a>,
@@ -152,7 +153,7 @@ impl<'a> SarifRule<'a> {
             help: SarifMessage {
                 text: Cow::Borrowed(metadata.summary),
             },
-            help_uri: &metadata.help_url,
+            help_uri: metadata.help_url.as_deref(),
             properties: SarifProperties {
                 id: code,
                 // Preserve the existing SARIF output when preview prefers rule names:

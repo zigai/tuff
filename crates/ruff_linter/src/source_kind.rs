@@ -111,6 +111,15 @@ impl SourceKind {
 
     /// Read the [`SourceKind`] from the given path. Returns `None` if the source is a TOML file.
     pub fn from_path(path: &Path, source_type: SourceType) -> Result<Option<Self>, SourceError> {
+        if matches!(source_type, SourceType::Python(_) | SourceType::Markdown) {
+            // Check file type before opening so FIFOs and sockets fail instead of blocking.
+            let metadata = std::fs::metadata(path)?;
+            if !metadata.is_file() {
+                return Err(
+                    io::Error::new(io::ErrorKind::InvalidInput, "expected a regular file").into(),
+                );
+            }
+        }
         match source_type {
             SourceType::Python(PySourceType::Ipynb) => {
                 let notebook = Notebook::from_path(path)?;

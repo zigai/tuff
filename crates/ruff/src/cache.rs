@@ -205,16 +205,24 @@ impl Cache {
             return Ok(());
         }
 
+        // Serialize before creating a temporary file so non-UTF-8 paths on platforms without raw-byte
+        // serialization cannot leave an empty temp file or abort the run.
+        let serialized = match rkyv::to_bytes::<rkyv::rancor::Error>(&self.package) {
+            Ok(serialized) => serialized,
+            Err(err) => {
+                warn_user!(
+                    "Failed to serialize cache data for `{}`: {err}",
+                    self.package.package_root.display()
+                );
+                return Ok(());
+            }
+        };
+
         // Write the cache to a temporary file first and then rename it for an "atomic" write.
         // Protects against data loss if the process is killed during the write and races between different ruff
         // processes, resulting in a corrupted cache file. https://github.com/astral-sh/ruff/issues/8147#issuecomment-1943345964
         let mut temp_file = tempfile_in(self.path.parent().expect("Write path must have a parent"))
             .context("Failed to create temporary file")?;
-
-        // Serialize to in-memory buffer because hyperfine benchmark showed that it's faster than
-        // using a `BufWriter` and our cache files are small enough that streaming isn't necessary.
-        let serialized = rkyv::to_bytes::<rkyv::rancor::Error>(&self.package)
-            .context("Failed to serialize cache data")?;
         temp_file
             .write_all(&serialized)
             .context("Failed to write serialized cache to temporary file.")?;
@@ -378,6 +386,50 @@ fn tempfile_in(path: &Path) -> io::Result<NamedTempFile> {
     tempfile::Builder::new().tempfile_in(path)
 }
 
+#[cfg(unix)]
+struct PathAsBytes;
+
+#[cfg(unix)]
+impl rkyv::with::ArchiveWith<PathBuf> for PathAsBytes {
+    type Archived = rkyv::vec::ArchivedVec<u8>;
+    type Resolver = rkyv::vec::VecResolver;
+
+    fn resolve_with(field: &PathBuf, resolver: Self::Resolver, out: rkyv::Place<Self::Archived>) {
+        use std::os::unix::ffi::OsStrExt;
+        rkyv::vec::ArchivedVec::resolve_from_slice(field.as_os_str().as_bytes(), resolver, out);
+    }
+}
+
+#[cfg(unix)]
+impl<S> rkyv::with::SerializeWith<PathBuf, S> for PathAsBytes
+where
+    S: rkyv::rancor::Fallible + rkyv::ser::Allocator + rkyv::ser::Writer + ?Sized,
+{
+    fn serialize_with(field: &PathBuf, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+        use std::os::unix::ffi::OsStrExt;
+        rkyv::vec::ArchivedVec::<u8>::serialize_from_slice(field.as_os_str().as_bytes(), serializer)
+    }
+}
+
+#[cfg(unix)]
+impl<D> rkyv::with::DeserializeWith<rkyv::vec::ArchivedVec<u8>, PathBuf, D> for PathAsBytes
+where
+    D: rkyv::rancor::Fallible + ?Sized,
+{
+    fn deserialize_with(
+        field: &rkyv::vec::ArchivedVec<u8>,
+        _: &mut D,
+    ) -> Result<PathBuf, D::Error> {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(field.as_slice())))
+    }
+}
+
+#[cfg(unix)]
+type PathSerializer = PathAsBytes;
+#[cfg(not(unix))]
+type PathSerializer = rkyv::with::AsString;
+
 /// On disk representation of a cache of a package.
 #[derive(rkyv::Archive, Debug, rkyv::Deserialize, rkyv::Serialize)]
 struct PackageCache {
@@ -385,10 +437,10 @@ struct PackageCache {
     ///
     /// Usually this is a directory, but it can also be a single file in case of
     /// single file "packages", e.g. scripts.
-    #[rkyv(with = rkyv::with::AsString)]
+    #[rkyv(with = PathSerializer)]
     package_root: PathBuf,
     /// Mapping of source file path to it's cached data.
-    #[rkyv(with = rkyv::with::MapKV<rkyv::with::AsString, rkyv::with::Identity>)]
+    #[rkyv(with = rkyv::with::MapKV<PathSerializer, rkyv::with::Identity>)]
     files: FxHashMap<RelativePathBuf, FileCache>,
 }
 
@@ -1204,6 +1256,73 @@ unknown = true
 
         assert!(!file_cache.data.linted);
         assert!(file_cache.data.formatted);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_are_cached_and_persisted() -> Result<()> {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = temp_dir().join("ruff_tests/cache/non_utf8_paths");
+        let _ = fs::remove_dir_all(&base);
+        let cache_dir = base.join("cache");
+        let package_root = base.join(OsStr::from_bytes(b"pkg\xff"));
+        cache::init(&cache_dir)?;
+        fs::create_dir_all(&package_root)?;
+
+        let project = test_project(&package_root, cache_dir, "F401");
+        let bad_name = Path::new(OsStr::from_bytes(b"bad\xff.py"));
+        let bad_path = package_root.join(bad_name);
+        let good_path = package_root.join("good.py");
+        fs::write(&bad_path, b"import os\n")?;
+        fs::write(&good_path, b"x=1\n")?;
+
+        let cache = Cache::open(package_root.clone(), &project.settings);
+        let bad_diag = lint_path(
+            &bad_path,
+            Some(PackageRoot::root(&package_root)),
+            &FxHashMap::default(),
+            &project,
+            &ConfigArguments::default(),
+            Some(&cache),
+            flags::Noqa::Enabled,
+            flags::FixMode::Generate,
+            UnsafeFixes::Enabled,
+        )?;
+        assert_eq!(bad_diag.inner.len(), 1);
+        let good_diag = lint_path(
+            &good_path,
+            Some(PackageRoot::root(&package_root)),
+            &FxHashMap::default(),
+            &project,
+            &ConfigArguments::default(),
+            Some(&cache),
+            flags::Noqa::Enabled,
+            flags::FixMode::Generate,
+            UnsafeFixes::Enabled,
+        )?;
+        assert!(good_diag.inner.is_empty());
+
+        let formatted = format_path(
+            &bad_path,
+            &project,
+            &ConfigArguments::default(),
+            SourceType::Python(PySourceType::Python),
+            FormatMode::Write,
+            None,
+            Some(&cache),
+        )
+        .unwrap();
+        assert!(matches!(formatted, FormatResult::Unchanged));
+
+        cache.persist()?;
+
+        let reopened = Cache::open(package_root, &project.settings);
+        assert!(reopened.package.files.contains_key(bad_name));
+        assert!(reopened.package.files.contains_key(Path::new("good.py")));
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
     }
 
     struct TestCache {

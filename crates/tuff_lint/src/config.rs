@@ -133,18 +133,35 @@ impl LintOptions {
         })
     }
 
-    fn resolve_paths(&mut self, directory: &Path) {
+    fn resolve_paths(&mut self, directory: &Path) -> Result<()> {
+        self.resolve_paths_with(directory, |raw| {
+            shellexpand::full(raw)
+                .map(std::borrow::Cow::into_owned)
+                .map_err(anyhow::Error::from)
+        })
+    }
+
+    fn resolve_paths_with(
+        &mut self,
+        directory: &Path,
+        mut expand: impl FnMut(&str) -> Result<String>,
+    ) -> Result<()> {
         if let Some(plugin_dirs) = &mut self.plugin_dirs {
             for plugin_dir in plugin_dirs {
-                *plugin_dir = directory.join(&*plugin_dir);
+                let expanded = expand_path(plugin_dir, "plugin-dirs", &mut expand)?;
+                *plugin_dir = directory.join(expanded);
             }
         }
         // A bare interpreter name is looked up on `PATH` instead.
-        if let Some(python) = &mut self.python
-            && python.components().count() > 1
-        {
-            *python = directory.join(&*python);
+        if let Some(python) = &mut self.python {
+            let expanded = expand_path(python, "python", &mut expand)?;
+            *python = if expanded.components().count() > 1 {
+                directory.join(expanded)
+            } else {
+                expanded
+            };
         }
+        Ok(())
     }
 
     pub fn spacing_policy(
@@ -152,6 +169,18 @@ impl LintOptions {
         formatter_rules: &[SpacingRule],
         enabled: impl Fn(&str) -> bool,
     ) -> Result<SpacingPolicy> {
+        let selected = self.selected_codes();
+        let selected_spacing: Vec<_> = SpacingRule::ALL
+            .into_iter()
+            .filter(|rule| {
+                builtin::spacing::RULES
+                    .iter()
+                    .find(|definition| definition.name == rule.name())
+                    .is_some_and(|definition| selected.contains(&definition.code))
+            })
+            .collect();
+        spacing::validate(&selected_spacing)?;
+
         let ignored = self.ignored_codes();
         let mut policy = SpacingPolicy::default();
         for rule in SpacingRule::ALL {
@@ -273,6 +302,18 @@ fn read_options(path: &Path) -> Result<Option<Options>> {
     Ok(options)
 }
 
+fn expand_path(
+    path: &Path,
+    setting: &str,
+    expand: &mut impl FnMut(&str) -> Result<String>,
+) -> Result<PathBuf> {
+    let Some(raw) = path.to_str() else {
+        return Ok(path.to_path_buf());
+    };
+    let expanded = expand(raw).with_context(|| format!("invalid `{setting}` value `{raw}`"))?;
+    Ok(PathBuf::from(expanded))
+}
+
 pub fn from_path(path: Option<&Path>) -> Result<Options> {
     let Some(path) = path else {
         return Ok(Options::default());
@@ -280,7 +321,7 @@ pub fn from_path(path: Option<&Path>) -> Result<Options> {
     let mut options = read_options(path)?.unwrap_or_default();
     options.lint.source = Some(path.to_path_buf());
     if let Some(directory) = path.parent() {
-        options.lint.resolve_paths(directory);
+        options.lint.resolve_paths(directory)?;
     }
     Ok(options)
 }
@@ -413,7 +454,7 @@ mod tests {
             python: Some(PathBuf::from(".venv/bin/python")),
             ..LintOptions::default()
         };
-        options.resolve_paths(Path::new("/project"));
+        options.resolve_paths(Path::new("/project")).unwrap();
         let config = options.plugin_config().unwrap();
         assert_eq!(
             config.plugin_dirs,
@@ -428,9 +469,67 @@ mod tests {
             python: Some(PathBuf::from("python3.12")),
             ..LintOptions::default()
         };
-        options.resolve_paths(Path::new("/project"));
+        options.resolve_paths(Path::new("/project")).unwrap();
         assert_eq!(options.python, Some(PathBuf::from("python3.12")));
         assert_eq!(options.plugin_config(), None);
+    }
+
+    #[test]
+    fn plugin_paths_expand_tilde_and_environment_variables() {
+        let mut options = LintOptions {
+            plugin_dirs: Some(vec![
+                PathBuf::from("~/rules"),
+                PathBuf::from("$SHARED/rules"),
+            ]),
+            python: Some(PathBuf::from("~/bin/python")),
+            ..LintOptions::default()
+        };
+        options
+            .resolve_paths_with(Path::new("/project"), |raw| {
+                shellexpand::full_with_context(
+                    raw,
+                    || Some("/home/tester"),
+                    |name| match name {
+                        "SHARED" => Ok(Some("/opt/shared")),
+                        _ => Err(std::env::VarError::NotPresent),
+                    },
+                )
+                .map(std::borrow::Cow::into_owned)
+                .map_err(anyhow::Error::from)
+            })
+            .unwrap();
+        let config = options.plugin_config().unwrap();
+        assert_eq!(
+            config.plugin_dirs,
+            [
+                PathBuf::from("/home/tester/rules"),
+                PathBuf::from("/opt/shared/rules")
+            ]
+        );
+        assert_eq!(
+            config.python,
+            Some(PathBuf::from("/home/tester/bin/python"))
+        );
+
+        let mut options = LintOptions {
+            python: Some(PathBuf::from("$MYPY")),
+            ..LintOptions::default()
+        };
+        options
+            .resolve_paths_with(Path::new("/project"), |raw| {
+                shellexpand::full_with_context(
+                    raw,
+                    || Some("/home/tester"),
+                    |name| match name {
+                        "MYPY" => Ok(Some("python3.12")),
+                        _ => Err(std::env::VarError::NotPresent),
+                    },
+                )
+                .map(std::borrow::Cow::into_owned)
+                .map_err(anyhow::Error::from)
+            })
+            .unwrap();
+        assert_eq!(options.python, Some(PathBuf::from("python3.12")));
     }
 
     #[test]

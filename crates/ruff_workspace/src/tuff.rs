@@ -240,8 +240,6 @@ fn apply_collections_table(
             policy.layout = CollectionLayout::ExpandIfMoreThan {
                 threshold: threshold.unwrap_or(current),
             };
-        } else if let Some(threshold) = threshold {
-            policy.layout = CollectionLayout::ExpandIfMoreThan { threshold };
         }
     }
 
